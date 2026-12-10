@@ -116,11 +116,21 @@ def score_results():
    scores=completed[p["event_id"]].get("scores") or []
    try:d={x["name"]:float(x["score"]) for x in scores}
    except (ValueError,KeyError,TypeError):continue
-   if len(d)<2:continue
+   if len(d)!=2:continue
    maximum=max(d.values());winners=[name for name,n in d.items() if n==maximum]
-   if len(winners)!=1:continue
-   won=p["selection"]==winners[0]
-   with db() as c:c.execute("update picks set status=?,payout=? where id=? and status='pending'",("won" if won else "lost",round(p["stake"]*p["decimal"],2) if won else 0,p["id"]))
+   is_draw=len(winners)!=1
+   if is_draw:
+    if sport.startswith("soccer_"):
+     selection_draw=p["selection"].casefold() in ("draw","tie")
+     state="won" if selection_draw else "lost"
+     payout=round(p["stake"]*p["decimal"],2) if selection_draw else 0
+    else:
+     state="void"
+     payout=p["stake"]
+   else:
+    state="won" if p["selection"]==winners[0] else "lost"
+    payout=round(p["stake"]*p["decimal"],2) if state=="won" else 0
+   with db() as c:c.execute("update picks set status=?,payout=? where id=? and status='pending'",(state,payout,p["id"]))
    settled+=1
  return {"settled":settled,"notes":notes}
 @app.get("/")
