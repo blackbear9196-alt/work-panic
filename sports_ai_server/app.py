@@ -1,7 +1,7 @@
 import os,sqlite3,requests,threading,time,statistics,datetime,json,math
 from flask import Flask,request,session,redirect,render_template_string,jsonify
 from functools import wraps
-from agents import review
+from agents import review, freshness
 
 app=Flask(__name__)
 app.secret_key=os.environ["SESSION_SECRET"]
@@ -19,6 +19,7 @@ def init():
   c.execute("create table if not exists events(id text primary key,sport text,home text,away text,start text,raw text,updated text)")
   c.execute("create table if not exists picks(id integer primary key,event_id text,sport text,selection text,decimal real,stake real,status text default 'pending',payout real default 0,created text)")
   c.execute("create table if not exists logs(sport text primary key,events integer,err text,at text)")
+  c.execute("create table if not exists event_flags(id text primary key,changed integer default 0,missing integer default 0,reason text default '')")
 init()
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def kv(k,default=""):
@@ -83,9 +84,18 @@ def sync():
    try:
     data=fetch("sports/"+sport+"/odds/",{"regions":"us","markets":"h2h","oddsFormat":"decimal"})
     with db() as c:
+     seen=set()
      for e in data:
       if not e.get("id"):continue
-      c.execute("insert or replace into events values(?,?,?,?,?,?,?)",(e["id"],sport,e.get("home_team",""),e.get("away_team",""),e.get("commence_time",""),json.dumps(e),now()))
+      eid=e["id"];seen.add(eid)
+      old=c.execute("select home,away,start from events where id=?",(eid,)).fetchone()
+      diff=bool(old and (old["home"]!=e.get("home_team","") or old["away"]!=e.get("away_team","") or old["start"]!=e.get("commence_time","")))
+      c.execute("insert or replace into event_flags(id,changed,missing,reason) values(?,?,0,?)",(eid,int(diff),"대진/시간 변경 확인 필요" if diff else ""))
+      c.execute("insert or replace into events values(?,?,?,?,?,?,?)",(eid,sport,e.get("home_team",""),e.get("away_team",""),e.get("commence_time",""),json.dumps(e),now()))
+     # A missing event is quarantined, not declared cancelled.
+     for old in c.execute("select id from events where sport=? and start>?",(sport,now()[:19])).fetchall():
+      if old["id"] not in seen:
+       c.execute("insert into event_flags(id,changed,missing,reason) values(?,0,1,'최신 공급업체 일정에서 누락됨') on conflict(id) do update set missing=1,reason=excluded.reason",(old["id"],))
     out.append({"sport":label,"events":len(data),"error":""});total+=len(data)
    except Exception as ex:out.append({"sport":label,"events":0,"error":str(ex)[:160]})
    with db() as c:c.execute("insert or replace into logs values(?,?,?,?)",(sport,out[-1]["events"],out[-1]["error"],now()))
@@ -121,6 +131,7 @@ def status():
   rows=[dict(x) for x in c.execute("select * from events order by start")]
   picks=[dict(x) for x in c.execute("select * from picks order by id desc limit 200")]
   logs=[dict(x) for x in c.execute("select * from logs")]
+  flags={x["id"]:dict(x) for x in c.execute("select * from event_flags")}
  current=now()
  matches=[]
  for r in rows:
@@ -128,7 +139,9 @@ def status():
   e=json.loads(r["raw"])
   opts=candidates(e)
   if not opts:continue
-  matches.append({"id":r["id"],"sport":r["sport"],"match":r["away"]+" vs "+r["home"],"start":r["start"],"options":opts,"review":review(e,r["sport"])})
+  flag=flags.get(r["id"],{})
+  audit=review(e,r["sport"],r["updated"],bool(flag.get("changed")),bool(flag.get("missing")))
+  matches.append({"id":r["id"],"sport":r["sport"],"match":r["away"]+" vs "+r["home"],"start":r["start"],"options":opts,"review":audit})
  matches=sorted(matches,key=lambda e:max(o["gap_pct"] for o in e["options"]),reverse=True)
  settled=[x for x in picks if x["status"] in ("won","lost")]
  winnings=sum(x["payout"]-x["stake"] for x in settled)
@@ -154,6 +167,11 @@ def paper():
  data=request.get_json() or {}
  with db() as c:r=c.execute("select * from events where id=?",(data.get("id"),)).fetchone()
  if not r or r["start"]<now()[:19]:return jsonify(error="경기가 없거나 시작되었습니다."),400
+ with db() as c:flag=c.execute("select changed,missing from event_flags where id=?",(r["id"],)).fetchone()
+ if flag and (flag["changed"] or flag["missing"]):
+  return jsonify(error="대진 변경 또는 공급업체 목록 누락이 감지되어 재검증 전 가상 기록을 차단합니다."),409
+ check=freshness(json.loads(r["raw"]),r["updated"])
+ if not check["ok"]:return jsonify(error="데이터 검증 실패: "+" / ".join(check["reasons"])),409
  opt=next((x for x in candidates(json.loads(r["raw"])) if x["selection"]==data.get("selection")),None)
  if not opt:return jsonify(error="선택한 배당을 찾을 수 없습니다."),400
  with db() as c:
@@ -174,7 +192,7 @@ PAGE='''<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewpor
 <div class="panel"><div class="srow"><h2>경기별 배당 비교</h2><span class="muted" id="filtered"></span></div>
 <div class="toolbar"><label for="sport">종목</label><select id="sport" onchange="changed()"><option value="ALL">전체 종목</option><option value="basketball_nba">🏀 NBA</option><option value="americanfootball_nfl">🏈 NFL</option><option value="baseball_mlb">⚾ MLB</option><option value="icehockey_nhl">🏒 NHL</option><option value="mma_mixed_martial_arts">🥊 UFC / MMA</option><option value="soccer_epl">⚽ EPL</option><option value="soccer_usa_mls">⚽ MLS</option><option value="soccer_spain_la_liga">⚽ La Liga</option></select><input id="search" oninput="changed()" placeholder="팀 · 선수 · 경기 검색"><select id="sort" onchange="changed()"><option value="time">경기 시간순</option><option value="gap">배당 차이 큰 순</option></select></div>
 <p class="muted">각 경기의 <b>분석 에이전트 결과</b>에서 데이터·리스크 검토를 확인하세요. 에이전트는 규칙 기반이며 별도 AI 예측 모델은 아직 없습니다. 경기 하나당 한 줄만 표시합니다. <b>선택지 비교</b>를 눌러 해당 경기의 모든 베팅 옵션과 스포츠북을 확인할 수 있습니다. 배당 차이는 예상 수익률이 아닙니다.</p>
-<div class="scroll"><table><thead><tr><th>종목 / 경기</th><th>시작 · 현지 시간</th><th>시장 기준 대표 선택지</th><th>확률 · 배당</th><th>비교</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="scroll"><table><thead><tr><th>종목 / 경기</th><th>시작 · 현지 시간</th><th>배당시장 대표 선택지 (독립 예측 아님)</th><th>확률 · 배당</th><th>비교</th></tr></thead><tbody id="rows"></tbody></table></div>
 <div class="line" style="justify-content:space-between"><span id="pageinfo" class="muted"></span><span class="line"><button onclick="prev()">이전</button><button onclick="next()">다음</button></span></div></div>
 <div class="panel"><h2>가상 베팅 기록</h2><div class="scroll"><table><thead><tr><th>선택</th><th>금액</th><th>배당</th><th>상태</th></tr></thead><tbody id="picks"></tbody></table></div></div>
 <p class="muted">실제 베팅 주문은 실행하지 않습니다. 무료 Render 서버에서는 재시작이나 재배포 시 임시 키·기록이 사라질 수 있으며, 자동 실행도 보장되지 않습니다.</p></main>
@@ -210,7 +228,7 @@ async function action(f,success){$('notice').textContent='작업 중...';try{let
 function configure(){const k=$('key').value;$('key').value='';action(()=>api('/api/key',{key:k}),()=> 'API 키가 확인되었습니다. 경기 업데이트를 누르세요.')}
 function sync(){action(()=>api('/api/sync',{}),r=>'경기 수집 완료: '+(r.fetched||0)+'건'+(r.sports||[]).filter(x=>x.error).map(x=>'\n'+x.sport+': '+x.error).join(''))}
 function settle(){action(()=>api('/api/settle',{}),r=>'정산 완료: '+r.settled+'건'+(r.notes?.length?'\n'+r.notes.join('\n'):''))}
-function paper(i,j){const v=state.events[i],o=v.options[j];if(confirm('실제 돈이 아닌 가상 $10을 '+o.selection+'에 기록할까요?'))action(()=>api('/api/paper',{id:v.id,selection:o.selection}),()=> '가상 베팅이 기록되었습니다.')}
+function paper(i,j){const v=state.events[i],o=v.options[j];if(!v.review?.freshness?.ok){alert('데이터 재검증이 필요한 경기입니다. 기록할 수 없습니다.');return}if(confirm('실제 돈이 아닌 가상 $10을 '+o.selection+'에 기록할까요?'))action(()=>api('/api/paper',{id:v.id,selection:o.selection}),()=> '가상 베팅이 기록되었습니다.')}
 function prev(){page=Math.max(0,page-1);render()}function next(){page=Math.min(Math.max(0,Math.ceil(filtered.length/pageSize)-1),page+1);render()}
 load().catch(ex=>$('notice').textContent=ex.message);setInterval(()=>load().catch(()=>{}),60000);
 </script></html>'''
