@@ -2,6 +2,7 @@ import os,sqlite3,requests,threading,time,statistics,datetime,json,math
 from flask import Flask,request,session,redirect,render_template_string,jsonify
 from functools import wraps
 from agents import review, freshness
+from accuracy import metrics
 
 app=Flask(__name__)
 app.secret_key=os.environ["SESSION_SECRET"]
@@ -20,6 +21,7 @@ def init():
   c.execute("create table if not exists picks(id integer primary key,event_id text,sport text,selection text,decimal real,stake real,status text default 'pending',payout real default 0,created text)")
   c.execute("create table if not exists logs(sport text primary key,events integer,err text,at text)")
   c.execute("create table if not exists event_flags(id text primary key,changed integer default 0,missing integer default 0,reason text default '')")
+  c.execute("create table if not exists pick_audits(pick_id integer primary key,version text not null, start text not null, selection text not null, decimal real not null, data_valid integer not null, captured text not null, event_id text not null, sport text not null)")
 init()
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def kv(k,default=""):
@@ -131,6 +133,8 @@ def status():
   rows=[dict(x) for x in c.execute("select * from events order by start")]
   picks=[dict(x) for x in c.execute("select * from picks order by id desc limit 200")]
   logs=[dict(x) for x in c.execute("select * from logs")]
+  audits={x["pick_id"]:dict(x) for x in c.execute("select * from pick_audits")}
+  all_picks=[dict(x) for x in c.execute("select * from picks")]
   flags={x["id"]:dict(x) for x in c.execute("select * from event_flags")}
  current=now()
  matches=[]
@@ -143,10 +147,11 @@ def status():
   audit=review(e,r["sport"],r["updated"],bool(flag.get("changed")),bool(flag.get("missing")))
   matches.append({"id":r["id"],"sport":r["sport"],"match":r["away"]+" vs "+r["home"],"start":r["start"],"options":opts,"review":audit})
  matches=sorted(matches,key=lambda e:max(o["gap_pct"] for o in e["options"]),reverse=True)
- settled=[x for x in picks if x["status"] in ("won","lost")]
+ accuracy=metrics(all_picks,audits)
+ settled=[x for x in all_picks if x["status"] in ("won","lost")]
  winnings=sum(x["payout"]-x["stake"] for x in settled)
- balance=1000+winnings-sum(x["stake"] for x in picks if x["status"]=="pending")
- return jsonify({"configured":bool(key()),"events":matches[:500],"log":logs,"last_sync":kv("last_sync"),"remaining":kv("remaining","unavailable"),"balance":round(balance,2),"profit":round(winnings,2),"picks":picks,"winrate":round(100*sum(x["status"]=="won" for x in settled)/len(settled),1) if settled else None})
+ balance=1000+winnings-sum(x["stake"] for x in all_picks if x["status"]=="pending")
+ return jsonify({"configured":bool(key()),"events":matches[:500],"log":logs,"last_sync":kv("last_sync"),"remaining":kv("remaining","unavailable"),"balance":round(balance,2),"profit":round(winnings,2),"picks":picks,"winrate":accuracy["hit_rate"],"accuracy":accuracy})
 @app.post("/api/key")
 @login_required
 def save_key():
@@ -177,7 +182,9 @@ def paper():
  with db() as c:
   if c.execute("select 1 from picks where event_id=? and selection=?",(r["id"],opt["selection"])).fetchone():return jsonify(error="이미 기록됨"),400
   # Fixed paper stake. No real orders.
-  c.execute("insert into picks(event_id,sport,selection,decimal,stake,status,payout,created) values(?,?,?,?,?,'pending',0,?)",(r["id"],r["sport"],opt["selection"],opt["decimal"],10,now()))
+  created=now()
+  cursor=c.execute("insert into picks(event_id,sport,selection,decimal,stake,status,payout,created) values(?,?,?,?,?,'pending',0,?)",(r["id"],r["sport"],opt["selection"],opt["decimal"],10,created))
+  c.execute("insert into pick_audits(pick_id,version,start,selection,decimal,data_valid,captured,event_id,sport) values(?,'v2',?,?,?,1,?,?,?)",(cursor.lastrowid,r["start"],opt["selection"],opt["decimal"],r["updated"],r["id"],r["sport"]))
  return jsonify(ok=True)
 @app.post("/api/settle")
 @login_required
@@ -187,7 +194,8 @@ def health():return jsonify(ok=True)
 PAGE='''<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SPORTS AI AUTO</title><style>
 *{box-sizing:border-box}body{font:14px/1.5 system-ui,"Malgun Gothic",sans-serif;background:#0b1220;color:#ecf4ff;margin:0}header{padding:15px 4%;background:#142039;border-bottom:1px solid #2b4162;display:flex;justify-content:space-between}main{max-width:1320px;margin:auto;padding:20px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.card,.panel{background:#16253d;border:1px solid #2d4362;border-radius:12px;padding:15px}h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:0 0 10px}button,input,select{padding:9px 12px;border-radius:8px;background:#263d5e;color:white;border:1px solid #4a6d99;font:inherit}button{cursor:pointer}button:hover{background:#375780}button.blue{background:#2276e4}.line{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}.muted{color:#afc2db}.big{font-size:24px;font-weight:800}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{padding:11px 9px;border-bottom:1px solid #304660;text-align:left}th{font-size:12px;color:#b5c9e3;white-space:nowrap}td{vertical-align:middle}.positive{color:#69eab6}.warning{color:#ffcb88}.pill{background:#304d76;border-radius:8px;padding:4px 9px;white-space:nowrap}.right{text-align:right}.toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0}.toolbar input{flex:1;min-width:150px}.panel{margin:13px 0}#notice{white-space:pre-wrap;font-size:13px}small{display:block;color:#adc2dd}#rows tr:hover{background:#223653}.book{color:#a7c9f8}.srow{display:flex;justify-content:space-between;gap:12px;align-items:center}.details{border:1px solid #384f71;padding:8px 12px;border-radius:9px}.details summary{cursor:pointer}.option-row{display:flex;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid #324763;flex-wrap:wrap}.option-row:last-child{border:0}.nowrap{white-space:nowrap}@media(max-width:700px){.cards{grid-template-columns:repeat(2,1fr)}main{padding:12px}.card,.panel{padding:12px}.big{font-size:20px}}
 </style><header><b>SPORTS AI · AUTO</b><a href="/logout" style="color:#c2d6f4">로그아웃</a></header><main><h1>스포츠 경기 분석</h1><p class="muted">종목별 에이전트 검토 → 경기 비교 → 가상 기록. 시장 배당을 비교한 참고용 데이터이며, AI가 독립적으로 예측한 승률은 아닙니다.</p>
-<div class="cards"><div class="card"><div class="muted">가상 잔액</div><div class="big" id="balance">$1,000</div></div><div class="card"><div class="muted">정산 승률</div><div class="big" id="winrate">—</div></div><div class="card"><div class="muted">정산 손익</div><div class="big" id="profit">$0</div></div><div class="card"><div class="muted">표시 경기</div><div class="big" id="count">0</div></div></div>
+<div class="cards"><div class="card"><div class="muted">가상 잔액</div><div class="big" id="balance">$1,000</div></div><div class="card"><div class="muted">검증된 적중률</div><div class="big" id="winrate">—</div></div><div class="card"><div class="muted">정산 손익</div><div class="big" id="profit">$0</div></div><div class="card"><div class="muted">표시 경기</div><div class="big" id="count">0</div></div></div>
+<div class="panel"><h2>검증된 적중률</h2><p class="muted" id="accuracy_details">정산된 검증용 가상 베팅이 없습니다.</p><p class="muted">실제 경기 시작 전 기록하고 배당·대진·수집 시각이 검증된 가상 선택만 포함합니다. 과거 미검증 기록은 별도로 제외하며, 결과가 없으면 0%가 아니라 미측정으로 표시합니다.</p></div>
 <div class="panel"><div class="srow"><h2>데이터 연결</h2><span class="pill" id="connection">확인 중</span></div><div class="line"><input id="key" type="password" autocomplete="off" placeholder="The Odds API 키 · 필요할 때만 입력"><button onclick="configure()">API 키 연결</button><button class="blue" onclick="sync()">경기 업데이트</button><button onclick="settle()">결과 정산</button></div><div id="notice" class="muted"></div><div id="stats" class="muted"></div></div>
 <div class="panel"><div class="srow"><h2>경기별 배당 비교</h2><span class="muted" id="filtered"></span></div>
 <div class="toolbar"><label for="sport">종목</label><select id="sport" onchange="changed()"><option value="ALL">전체 종목</option><option value="basketball_nba">🏀 NBA</option><option value="americanfootball_nfl">🏈 NFL</option><option value="baseball_mlb">⚾ MLB</option><option value="icehockey_nhl">🏒 NHL</option><option value="mma_mixed_martial_arts">🥊 UFC / MMA</option><option value="soccer_epl">⚽ EPL</option><option value="soccer_usa_mls">⚽ MLS</option><option value="soccer_spain_la_liga">⚽ La Liga</option></select><input id="search" oninput="changed()" placeholder="팀 · 선수 · 경기 검색"><select id="sort" onchange="changed()"><option value="time">경기 시간순</option><option value="gap">배당 차이 큰 순</option></select></div>
@@ -221,6 +229,10 @@ function render(){
 async function load(){
  state=await api('/api/status');$('balance').textContent='$'+state.balance.toFixed(2);$('profit').textContent='$'+state.profit.toFixed(2);$('winrate').textContent=state.winrate===null?'—':state.winrate+'%';
  $('connection').textContent=state.configured?'API 연결됨':'API 키 필요';
+ if(state.accuracy){
+   const a=state.accuracy;
+   $('accuracy_details').textContent='검증 완료 '+a.settled+'건 ('+a.won+'승 '+a.lost+'패) · 적중률 '+(a.hit_rate===null?'미측정':a.hit_rate+'%')+' · ROI '+(a.roi===null?'미측정':a.roi+'%')+' · 종목별 '+a.per_sport.map(v=>name(v.sport)+' '+v.won+'/'+v.settled+' ('+v.hit_rate+'%)').join(' / ')+(a.excluded_legacy?' · 이전 미검증 기록 '+a.excluded_legacy+'건 제외':'')+' · 미정산 '+a.pending+'건 · 무효 '+a.void+'건';
+ }
  $('stats').textContent='마지막 업데이트: '+(state.last_sync?new Date(state.last_sync).toLocaleString('ko-KR'):'없음')+' · 스포츠별 수집: '+state.log.map(x=>name(x.sport)+' '+x.events+'건'+(x.err?' (오류)':'')).join(' / ');
  render()
 }
